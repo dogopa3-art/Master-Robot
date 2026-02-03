@@ -1,0 +1,82 @@
+import os
+import sqlite3
+import requests
+import pandas as pd
+import ccxt
+import threading
+from flask import Flask, request
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from ta.momentum import RSIIndicator
+from ta.trend import EMAIndicator
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+
+# --- SETUP ---
+load_dotenv()
+TOKEN = os.getenv("8557849648:AAFwSOR6zQ_8ENRVHfquiwor257EWhswnU8")
+NOWPAYMENTS_API_KEY = os.getenv("NYS4MAT-NSK4C7E-NX9QKHV-S4FXQFM")
+DB_NAME = "bot_data.db"
+exchange = ccxt.binance()
+
+app_flask = Flask(__name__)
+
+# --- DATABASE ---
+def init_db():
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, expiry_date TEXT)')
+
+def get_expiry(user_id):
+    with sqlite3.connect(DB_NAME) as conn:
+        res = conn.execute("SELECT expiry_date FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return datetime.strptime(res[0], '%Y-%m-%d %H:%M:%S') if res else None
+
+# --- WEBHOOK ---
+@app_flask.route('/webhook', methods=['POST'])
+def payment_webhook():
+    data = request.json
+    if data.get('payment_status') == 'finished':
+        user_id = int(data.get('order_id'))
+        new_expiry = (datetime.now() + timedelta(days=30)).strftime('%Y-%m-%d %H:%M:%S')
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.execute("INSERT OR REPLACE INTO users (user_id, expiry_date) VALUES (?, ?)", (user_id, new_expiry))
+        return "OK", 200
+    return "Not Finished", 200
+
+# --- COMMANDS ---
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    expiry = get_expiry(update.effective_user.id)
+    if expiry and expiry > datetime.now():
+        days_left = (expiry - datetime.now()).days
+        await update.message.reply_text(f"✅ Active! {days_left} days remaining.")
+    else:
+        await update.message.reply_text("❌ No active subscription.")
+
+async def signal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    expiry = get_expiry(update.effective_user.id)
+    if expiry and expiry > datetime.now():
+        try:
+            bars = exchange.fetch_ohlcv("BTC/USDT", timeframe='1h', limit=100)
+            df = pd.DataFrame(bars, columns=['ts', 'open', 'high', 'low', 'close', 'vol'])
+            rsi = RSIIndicator(df['close']).rsi().iloc[-1]
+            ema = EMAIndicator(df['close']).ema_indicator().iloc[-1]
+            await update.message.reply_text(f"📊 *BTC/USDT*\nRSI: {rsi:.2f}\nEMA: {ema:.2f}", parse_mode="Markdown")
+        except Exception as e:
+            await update.message.reply_text("⚠️ Exchange error. Try again.")
+    else:
+        await update.message.reply_text("🚫 Sub required. Use /subscribe.")
+
+async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # API Logic here... (same as previous)
+    await update.message.reply_text("Generating payment link...")
+
+# --- RUN ---
+if __name__ == '__main__':
+    init_db()
+    threading.Thread(target=lambda: app_flask.run(host='0.0.0.0', port=5000), daemon=True).start()
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("signal", signal_cmd))
+    app.add_handler(CommandHandler("subscribe", subscribe))
+    app.run_polling()
+
